@@ -141,6 +141,11 @@ jobs:
               ray stop --force
               [ $code -eq 0 ] || exit $code
           done
+          # The clockstrider package imports neither torch nor ray, so its
+          # suite lives outside tests/unit_tests and runs in one shard.
+          if [ "$shard" = "core-and-comm" ]; then
+              pytest tests/clockstrider
+          fi
 
   unit-tests-rocm:
     if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).accel == 'true' }}
