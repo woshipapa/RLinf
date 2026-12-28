@@ -75,7 +75,6 @@ jobs:
             shared_filter: &shared
               - *install
               - 'rlinf/cli/**'
-              - 'rlinf/clockstrider/**'
               - 'rlinf/scheduler/**'
               - 'rlinf/utils/**'
               - 'rlinf/models/tokenization/**'
@@ -1017,7 +1016,6 @@ jobs:
               - 'toolkits/rmbench/**'
               - 'rlinf/envs/sim/rmbench/**'
               - 'tests/unit_tests/**'
-              - 'tests/clockstrider/**'
               - 'tests/conftest.py'
               - '.github/workflows/unit-tests.yml'
               - 'docker/README.md'

@@ -421,6 +421,94 @@ class ArmResult:
         """Energy-delay product of the mean measured step."""
         return self.step_ms_mean * self.step_energy_j_mean
 
+    @property
+    def mean_iter_time_s(self) -> float:
+        """Mean seconds per measured iteration, warmup fully excluded."""
+        return self.step_ms_mean / 1000.0
+
+    @property
+    def mean_iter_energy_j(self) -> float:
+        """Mean joules per measured iteration, warmup fully excluded."""
+        return self.step_energy_j_mean
+
+
+@dataclass(frozen=True)
+class IterationMetrics:
+    """Per-iteration time and energy of one arm against the baseline arm.
+
+    Every figure averages the measured iterations only; init, prewarm and
+    warmup steps are excluded from the window the means are taken over.
+
+    Attributes:
+        mean_iter_time_s: Mean seconds per measured iteration.
+        mean_iter_energy_j: Mean joules per measured iteration.
+        delta_iter_time_s: Seconds per iteration above the baseline, negative
+            when the arm is faster.
+        delta_iter_time_pct: The same as a percentage of the baseline.
+        iter_energy_reduction_j: Joules per iteration saved against the
+            baseline, positive when the arm saves energy.
+        iter_energy_reduction_pct: The same as a percentage of the baseline.
+        measured_iters: Iterations the means average over.
+    """
+
+    mean_iter_time_s: float
+    mean_iter_energy_j: float
+    delta_iter_time_s: float
+    delta_iter_time_pct: float
+    iter_energy_reduction_j: float
+    iter_energy_reduction_pct: float
+    measured_iters: int
+
+    @classmethod
+    def compare(cls, result: ArmResult, baseline: ArmResult) -> IterationMetrics:
+        """Measure one arm's iteration cost against the baseline arm's.
+
+        Args:
+            result: The arm to score.
+            baseline: The arm every delta is taken against.
+
+        Returns:
+            The per-iteration metrics.
+
+        Raises:
+            ValueError: If the baseline iteration cost is not positive, which
+                would make every ratio meaningless.
+        """
+        if baseline.mean_iter_time_s <= 0.0 or baseline.mean_iter_energy_j <= 0.0:
+            raise ValueError(
+                f"baseline iteration cost must be positive, got "
+                f"{baseline.mean_iter_time_s}s and {baseline.mean_iter_energy_j}J"
+            )
+        energy_saved = baseline.mean_iter_energy_j - result.mean_iter_energy_j
+        return cls(
+            mean_iter_time_s=result.mean_iter_time_s,
+            mean_iter_energy_j=result.mean_iter_energy_j,
+            delta_iter_time_s=result.mean_iter_time_s - baseline.mean_iter_time_s,
+            delta_iter_time_pct=100.0
+            * (result.mean_iter_time_s / baseline.mean_iter_time_s - 1.0),
+            iter_energy_reduction_j=energy_saved,
+            iter_energy_reduction_pct=100.0
+            * energy_saved
+            / baseline.mean_iter_energy_j,
+            measured_iters=result.measured_steps,
+        )
+
+    def as_dict(self) -> dict[str, float | int]:
+        """Return the metrics as JSON-serializable fields.
+
+        Returns:
+            A mapping of every per-iteration figure.
+        """
+        return {
+            "mean_iter_time_s": self.mean_iter_time_s,
+            "mean_iter_energy_j": self.mean_iter_energy_j,
+            "delta_iter_time_s": self.delta_iter_time_s,
+            "delta_iter_time_pct": self.delta_iter_time_pct,
+            "iter_energy_reduction_j": self.iter_energy_reduction_j,
+            "iter_energy_reduction_pct": self.iter_energy_reduction_pct,
+            "measured_iters": self.measured_iters,
+        }
+
 
 def parse_arms(raw: str) -> tuple[Arm, ...]:
     """Resolve a comma-separated arm list, keeping its order.
@@ -966,6 +1054,7 @@ def summarize(
                 "delta_E_pct": 100.0
                 * (result.step_energy_j_mean / baseline.step_energy_j_mean - 1.0),
                 "edp_ratio_vs_baseline": result.edp / baseline.edp,
+                **IterationMetrics.compare(result, baseline).as_dict(),
                 "async_clock": result.clock,
                 "closed_loop": result.closed_loop,
             }
@@ -1054,12 +1143,20 @@ def main(argv: Sequence[str] | None = None, stream: TextIO | None = None) -> int
     result = run(args)
     out = sys.stdout if stream is None else stream
     arms = result["arms"]
-    summary = " | ".join(
-        f"{name}: T={body['T_step_ms_mean']:.1f}ms E={body['E_step_j_mean']:.1f}J "
-        f"locks={body['nonzero_lock_count']} tok_r={body['tok_r']:.4f}"
-        for name, body in arms.items()
+    out.write(
+        f"[clockstrider] {args.out_dir} :: {args.device_family}, "
+        f"{args.meas_steps} measured iters/arm, {args.warmup_steps} warmup excluded\n"
     )
-    out.write(f"[clockstrider] {args.out_dir} :: {summary}\n")
+    for name, body in arms.items():
+        out.write(
+            f"[clockstrider] {name:<11} "
+            f"iter_time={body['mean_iter_time_s']:.4f}s "
+            f"({body['delta_iter_time_s']:+.4f}s, {body['delta_iter_time_pct']:+.2f}%) "
+            f"iter_energy={body['mean_iter_energy_j']:.2f}J "
+            f"(saved {body['iter_energy_reduction_j']:+.2f}J, "
+            f"{body['iter_energy_reduction_pct']:+.2f}%) "
+            f"locks={body['nonzero_lock_count']} tok_r={body['tok_r']:.4f}\n"
+        )
     return 0
 
 

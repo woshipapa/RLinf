@@ -55,6 +55,15 @@ from rlinf.clockstrider.cost_model import (
     reference_calibration,
     stages_in_regime,
 )
+from rlinf.clockstrider.dynamic_transition import (
+    DynamicTransitionPlanner,
+    MigrationAlgo,
+    ReleaseRule,
+    TransitionPhase,
+    TransitionRule,
+    default_topology,
+    synthetic_workload,
+)
 from rlinf.clockstrider.spatial_planner import Arm, SpatialPlanner
 
 PACKAGE_DIR = Path(__file__).resolve().parents[2] / "rlinf" / "clockstrider"
@@ -648,8 +657,14 @@ def scanned_files():
 def test_no_private_hosts_paths_or_secrets_are_committed():
     patterns = sanitization_patterns()
     findings = []
+    scanned = scanned_files()
+    # Every module the package ships has to be in the scan, including the ones
+    # added after it was written.
+    assert {path.name for path in scanned} >= {
+        path.name for path in PACKAGE_DIR.glob("*.py")
+    }
 
-    for path in scanned_files():
+    for path in scanned:
         text = path.read_text(encoding="utf-8")
         for number, line in enumerate(text.splitlines(), start=1):
             for label, pattern in patterns.items():
@@ -688,3 +703,433 @@ def test_sanitization_scan_catches_a_planted_violation(tmp_path):
         "private hostname",
         "cloud access key",
     }
+
+
+# (g) Upstream count-based migration against the LPT balanced one.
+#
+# Every workload below comes from `synthetic_workload`, a deterministic fixture.
+# These are NOT hardware measurements: they exercise the decision rules, not the
+# machine. Replace the fixture with measured drain probes and instance reports
+# before reading any number here as a hardware result.
+
+HEAVY_TAIL_SKEW = 0.15
+BALANCED_SKEW = 0.0
+
+
+def transition_fixture(family="h100", *, skew, **kwargs):
+    """Build a planner and a synthetic handover workload for one family.
+
+    The workload is a fixture, not a hardware measurement.
+    """
+    topology = default_topology(16)
+    planner = DynamicTransitionPlanner(reference_calibration(family), topology)
+    workload = synthetic_workload(
+        instances=topology.rollout_instances,
+        groups_per_instance=4,
+        skew=skew,
+        **kwargs,
+    )
+    return planner, workload
+
+
+@pytest.mark.parametrize("family", device_family_names())
+def test_lpt_migration_beats_upstream_sequential_on_a_skewed_tail(family):
+    """Synthetic fixture, not a hardware measurement."""
+    planner, workload = transition_fixture(family, skew=HEAVY_TAIL_SKEW)
+    # Hold the release plan fixed so only the assignment rule differs.
+    release = planner.plan_release(Arm.NATIVE, workload)
+
+    sequential = planner.assign_migration(Arm.NATIVE, workload, release)
+    lpt = planner.assign_migration(Arm.L1, workload, release)
+
+    assert sequential.algo is MigrationAlgo.SEQUENTIAL
+    assert lpt.algo is MigrationAlgo.LPT
+    # Both rules must move exactly the same groups; only where differs.
+    assert sequential.assigned_group_ids == lpt.assigned_group_ids
+    assert sequential.assigned_group_ids == {
+        group.group_id for group in workload.migrating
+    }
+    assert sum(sequential.loads) == sum(lpt.loads)
+
+    # Counting aborted sequences ignores how much decoding each group owes, so
+    # the upstream fill leaves one instance with the tail.
+    assert lpt.makespan_tokens < sequential.makespan_tokens
+    assert lpt.imbalance_pct < sequential.imbalance_pct
+    assert lpt.imbalance_pct < 25.0
+    assert sequential.imbalance_pct > 100.0
+
+
+@pytest.mark.parametrize("family", device_family_names())
+def test_release_rules_differ_on_the_instance_floor_they_derive(family):
+    """Synthetic fixture, not a hardware measurement."""
+    planner, workload = transition_fixture(family, skew=HEAVY_TAIL_SKEW)
+
+    native = planner.plan_release(Arm.NATIVE, workload)
+    aware = planner.plan_release(Arm.L1, workload)
+
+    assert native.rule is ReleaseRule.REQUEST_COUNT
+    assert aware.rule is ReleaseRule.TOKEN_KV_MAKESPAN
+    # The request-count floor counts requests only, so it frees more GPUs than
+    # the tail can absorb and leaves fewer instances decoding it.
+    assert native.min_instance_num < aware.min_instance_num
+    assert native.released_instance_num > aware.released_instance_num
+    # Both stay on the TP-aligned DP grid the actor is allowed to jump to.
+    for plan in (native, aware):
+        assert plan.actor_dp_size in planner.topology.actor_valid_dp_sizes
+        assert plan.actor_dp_size >= planner.topology.actor_dp_size
+        assert plan.released_gpu_num % planner.topology.rollout_mp_size == 0
+
+
+@pytest.mark.parametrize("family", device_family_names())
+def test_transition_triggers_differ_between_count_and_token_rules(family):
+    """Synthetic fixture, not a hardware measurement."""
+    planner, workload = transition_fixture(family, skew=HEAVY_TAIL_SKEW)
+
+    native = planner.plan(Arm.NATIVE, workload)
+    aware = planner.plan(Arm.L1, workload)
+
+    assert native.decision.rule is TransitionRule.COUNT_HALF
+    assert native.decision.threshold == workload.rollout_total_tasks // 2
+    assert aware.decision.rule is TransitionRule.TOKEN_KV_AWARE
+    # The token rule reasons about remaining decode work, not request counts.
+    assert aware.decision.remaining_tokens <= aware.decision.threshold
+    assert aware.decision.step != native.decision.step
+
+
+# (h) Lock budget per arm, for the dynamic handover too.
+
+
+@pytest.mark.parametrize("family", device_family_names())
+def test_transition_arms_emit_the_locks_their_capabilities_allow(family):
+    """Synthetic fixture, not a hardware measurement."""
+    planner, workload = transition_fixture(family, skew=HEAVY_TAIL_SKEW)
+    boost = planner.device.boost_mhz
+
+    for arm in NO_LOCK_ARMS:
+        plan = planner.plan(arm, workload)
+        assert plan.nonzero_lock_count == 0
+        assert all(phase.mhz == 0 for phase in plan.phases)
+    # Each locked arm is compared with the unlocked arm that makes the same
+    # partition and migration decisions, so only the clocks differ.
+    unlocked_twin = {Arm.L2: Arm.NATIVE, Arm.L1_L2: Arm.L1, Arm.CLOSED_LOOP: Arm.L1}
+    for arm in LOCKED_ARMS:
+        plan = planner.plan(arm, workload)
+        assert plan.nonzero_lock_count > 0
+        assert all(0 < phase.mhz < boost for phase in plan.phases if phase.mhz)
+        # Absorbing slack must not push the locked phase past the critical one,
+        # so the overlapped window is exactly as long as without the locks.
+        twin = planner.plan(unlocked_twin[arm], workload)
+        assert plan.concurrent_ms == pytest.approx(twin.concurrent_ms, rel=1e-9)
+        assert plan.tail_slack_ms < twin.tail_slack_ms
+
+
+@pytest.mark.parametrize("family", device_family_names())
+def test_switch_energy_is_the_trapezoid_of_the_power_ramp(family):
+    """Synthetic fixture, not a hardware measurement."""
+    planner, workload = transition_fixture(family, skew=HEAVY_TAIL_SKEW)
+    plan = planner.plan(Arm.L1_L2, workload)
+    switch_s = planner.switch_ms / 1000.0
+
+    expected = 0.0
+    for phase in plan.phases:
+        if phase.mhz == 0:
+            continue
+        boost_w = planner.model.power_w(phase.phase.stage, phase.n_gpus, 0)
+        # Into the lock and back out of it, each a continuous ramp.
+        expected += 2.0 * switch_s * (boost_w + phase.power_w) / 2.0
+
+    assert plan.switch_energy_j == pytest.approx(expected, rel=1e-12)
+    # A dead-spin model would charge two switch windows at full TDP per phase.
+    locked_gpus = sum(phase.n_gpus for phase in plan.phases if phase.mhz)
+    assert plan.switch_energy_j < 2.0 * switch_s * planner.device.tdp_w * locked_gpus
+
+
+# (i) Dual-win trend on a skewed tail, energy-dominated on a balanced one.
+
+
+@pytest.mark.parametrize("family", device_family_names())
+def test_skewed_tail_yields_a_dual_win_for_the_workload_aware_arms(family):
+    """Dual win in the tail-dominated regime of a synthetic fixture.
+
+    The fixture's training phase is shorter than the upstream plan's rollout
+    tail, so shortening that tail shortens the whole iteration. This is a
+    synthetic fixture, not a hardware measurement, and the dual win is a
+    property of this regime rather than of every workload; the train-dominated
+    and single-straggler regimes are covered below.
+    """
+    planner, workload = transition_fixture(family, skew=HEAVY_TAIL_SKEW)
+    native = planner.plan(Arm.NATIVE, workload)
+    assert (
+        native.phase(TransitionPhase.ROLLOUT_TAIL).duration_ms
+        > native.phase(TransitionPhase.TRAIN).duration_ms
+    ), "the fixture must be tail-dominated for a time win to be reachable"
+
+    for arm in (Arm.L1, Arm.L1_L2, Arm.CLOSED_LOOP):
+        plan = planner.plan(arm, workload)
+        delta_t_pct = 100.0 * (plan.iter_time_ms / native.iter_time_ms - 1.0)
+        delta_e_pct = 100.0 * (plan.iter_energy_j / native.iter_energy_j - 1.0)
+        assert delta_t_pct < 0.0, f"{arm.value} did not shorten the iteration"
+        assert delta_e_pct < 0.0, f"{arm.value} did not cut the iteration energy"
+
+
+@pytest.mark.parametrize("family", device_family_names())
+def test_train_dominated_step_turns_the_win_energy_only(family):
+    """Where the dual win stops: a synthetic fixture, not a measurement.
+
+    When the training phase already outlasts the upstream rollout tail, no
+    assignment can shorten the iteration, so the workload-aware arms keep the
+    step time and win on energy alone. Asserting the boundary keeps the
+    dual-win claim above from being read as universal.
+    """
+    planner, workload = transition_fixture(
+        family, skew=HEAVY_TAIL_SKEW, train_tokens=1_400_000
+    )
+    native = planner.plan(Arm.NATIVE, workload)
+    assert (
+        native.phase(TransitionPhase.TRAIN).duration_ms
+        > native.phase(TransitionPhase.ROLLOUT_TAIL).duration_ms
+    )
+
+    # Rebalancing buys no time at all here, so L1 matches upstream exactly and
+    # the locked arms differ only by the migrate phase's time budget.
+    assert planner.plan(Arm.L1, workload).iter_time_ms == pytest.approx(
+        native.iter_time_ms, rel=1e-12
+    )
+    for arm in (Arm.L1, Arm.L1_L2, Arm.CLOSED_LOOP):
+        plan = planner.plan(arm, workload)
+        assert (
+            native.iter_time_ms
+            <= plan.iter_time_ms
+            <= native.iter_time_ms * (1.0 + planner.migrate_time_budget_frac)
+        )
+        assert plan.iter_energy_j < native.iter_energy_j
+
+
+@pytest.mark.parametrize("family", device_family_names())
+def test_dvfs_only_arm_is_energy_dominated_on_a_balanced_tail(family):
+    """Synthetic fixture, not a hardware measurement."""
+    planner, workload = transition_fixture(family, skew=BALANCED_SKEW)
+    native = planner.plan(Arm.NATIVE, workload)
+    plan = planner.plan(Arm.L2, workload)
+
+    delta_t_pct = 100.0 * (plan.iter_time_ms / native.iter_time_ms - 1.0)
+    delta_e_pct = 100.0 * (plan.iter_energy_j / native.iter_energy_j - 1.0)
+
+    # L2 keeps the upstream partition and migration, so only the clocks move:
+    # the overlapped slack is spent, and the serialized migrate phase pays at
+    # most its configured time budget.
+    assert 0.0 <= delta_t_pct <= 100.0 * planner.migrate_time_budget_frac
+    assert delta_e_pct < 0.0
+    assert abs(delta_e_pct) > abs(delta_t_pct)
+
+
+def test_one_dominant_straggler_bounds_what_balancing_can_buy():
+    """Where balancing stops: a synthetic fixture, not a measurement.
+
+    A single group that owes most of the remaining tokens cannot be split, so
+    it floors the makespan no matter how the rest is spread. Pinning that bound
+    keeps the balanced-assignment claim from being read as unconditional.
+    """
+    planner, workload = transition_fixture(skew=2.5)
+    release = planner.plan_release(Arm.NATIVE, workload)
+    heaviest = max(group.remaining_tokens for group in workload.migrating)
+    assert heaviest > workload.migrating_tokens / 2
+
+    lpt = planner.assign_migration(Arm.L1, workload, release)
+    sequential = planner.assign_migration(Arm.NATIVE, workload, release)
+
+    assert lpt.makespan_tokens >= heaviest
+    assert lpt.makespan_tokens <= sequential.makespan_tokens
+    # The straggler alone accounts for nearly the whole makespan, so balancing
+    # the remainder changes little.
+    assert lpt.makespan_tokens < heaviest * 1.5
+
+
+@pytest.mark.parametrize("family", device_family_names())
+def test_no_arm_lengthens_the_iteration_against_upstream(family):
+    """Synthetic fixture, not a hardware measurement."""
+    planner, workload = transition_fixture(family, skew=HEAVY_TAIL_SKEW)
+    native = planner.plan(Arm.NATIVE, workload)
+
+    for arm in Arm:
+        plan = planner.plan(arm, workload)
+        assert plan.iter_time_ms <= native.iter_time_ms * (
+            1.0 + planner.migrate_time_budget_frac
+        )
+        assert plan.iter_time_ms == pytest.approx(
+            plan.phase(TransitionPhase.MIGRATE).duration_ms + plan.concurrent_ms
+        )
+
+
+def test_transition_closed_loop_is_warmup_isolated_and_deterministic():
+    """Synthetic fixture, not a hardware measurement."""
+    planner, workload = transition_fixture(skew=HEAVY_TAIL_SKEW)
+    plan = planner.plan(Arm.CLOSED_LOOP, workload)
+    assert planner.controller(planner.plan(Arm.L1, workload), warmup_steps=3) is None
+
+    reports = []
+    for _ in range(3):
+        controller = planner.controller(plan, warmup_steps=3)
+        for step in range(3):
+            assert (
+                controller.observe(
+                    planner.tail_sample(plan, step=step, phase=Phase.WARMUP)
+                )
+                is None
+            )
+        assert controller.report.feedback_evals == 0
+        assert controller.targets == plan.targets
+        for step in range(3, 12):
+            controller.observe(
+                StageSample(
+                    step=step,
+                    phase=Phase.MEASURED,
+                    rollout_ms=plan.phase(TransitionPhase.ROLLOUT_TAIL).duration_ms
+                    * (1.6 if step % 4 == 3 else 0.55),
+                    train_ms=plan.phase(TransitionPhase.TRAIN).duration_ms,
+                )
+            )
+        reports.append(controller.report)
+
+    assert reports[0] == reports[1] == reports[2]
+    report = reports[0]
+    assert report.feedback_evals == 9
+    assert report.applied_vetoes > 0, "an overrunning tail must roll back to boost"
+    assert report.applied_step_downs > 0, "persistent tail slack must step down"
+    assert report.targets_changed == (report.applied_step_downs + report.applied_vetoes)
+
+
+def test_transition_plan_serializes_every_decision():
+    """Synthetic fixture, not a hardware measurement."""
+    planner, workload = transition_fixture(skew=HEAVY_TAIL_SKEW)
+    body = planner.plan(Arm.L1_L2, workload).as_dict()
+
+    assert json.loads(json.dumps(body))["arm"] == Arm.L1_L2.value
+    assert body["transition_rule"] == TransitionRule.TOKEN_KV_AWARE.value
+    assert body["release_rule"] == ReleaseRule.TOKEN_KV_MAKESPAN.value
+    assert body["migration_algo"] == MigrationAlgo.LPT.value
+    assert [entry["phase"] for entry in body["phases"]] == [
+        phase.value for phase in TransitionPhase
+    ]
+
+
+def test_workload_must_describe_the_planner_topology():
+    planner, _ = transition_fixture(skew=BALANCED_SKEW)
+
+    with pytest.raises(ValueError, match="rollout instances but"):
+        planner.plan(Arm.NATIVE, synthetic_workload(instances=4, groups_per_instance=4))
+
+
+# (j) Exact per-iteration metric formulas.
+
+
+def iter_metric_arms(tmp_path, family="h100"):
+    """Run a short dry run and return its per-arm result bodies."""
+    out_dir = tmp_path / "iter"
+    main(
+        [
+            "--device-family",
+            family,
+            "--warmup-steps",
+            "5",
+            "--meas-steps",
+            "8",
+            "--out-dir",
+            str(out_dir),
+            "--dry-run",
+        ],
+        stream=io.StringIO(),
+    )
+    return json.loads((out_dir / RESULT_FILE).read_text(encoding="utf-8"))
+
+
+def test_per_iteration_metrics_follow_their_formulas(tmp_path):
+    result = iter_metric_arms(tmp_path)
+    arms = result["arms"]
+    baseline = arms[Arm.NATIVE.value]
+
+    for name, body in arms.items():
+        assert body["measured_iters"] == 8
+        assert body["measured_iters"] == body["measured_steps"]
+        # The per-iteration means restate the step means in seconds and joules.
+        assert body["mean_iter_time_s"] == pytest.approx(
+            body["T_step_ms_mean"] / 1000.0, rel=1e-12
+        )
+        assert body["mean_iter_energy_j"] == pytest.approx(
+            body["E_step_j_mean"], rel=1e-12
+        )
+        assert body["delta_iter_time_s"] == pytest.approx(
+            body["mean_iter_time_s"] - baseline["mean_iter_time_s"], rel=1e-12
+        )
+        assert body["delta_iter_time_pct"] == pytest.approx(
+            100.0 * (body["mean_iter_time_s"] / baseline["mean_iter_time_s"] - 1.0),
+            rel=1e-12,
+        )
+        # Energy reduction is positive when the arm saves energy, so it is the
+        # sign-flipped counterpart of the legacy delta.
+        assert body["iter_energy_reduction_j"] == pytest.approx(
+            baseline["mean_iter_energy_j"] - body["mean_iter_energy_j"], rel=1e-12
+        )
+        assert body["iter_energy_reduction_pct"] == pytest.approx(
+            100.0 * body["iter_energy_reduction_j"] / baseline["mean_iter_energy_j"],
+            rel=1e-12,
+        )
+        assert body["iter_energy_reduction_pct"] == pytest.approx(
+            -body["delta_E_pct"], rel=1e-9
+        ), name
+        assert body["delta_iter_time_pct"] == pytest.approx(
+            body["delta_T_pct"], rel=1e-12
+        )
+
+    assert baseline["delta_iter_time_s"] == 0.0
+    assert baseline["iter_energy_reduction_j"] == 0.0
+    assert baseline["iter_energy_reduction_pct"] == 0.0
+
+
+def test_per_iteration_metrics_exclude_every_warmup_iteration(tmp_path):
+    result = iter_metric_arms(tmp_path)
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / "iter" / PROGRESS_FILE)
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+
+    for name, body in result["arms"].items():
+        measured = [
+            row for row in rows if row["arm"] == name and row["phase"] == "measured"
+        ]
+        assert len(measured) == body["measured_iters"]
+        # The mean covers exactly the measured rows and nothing else.
+        assert body["mean_iter_time_s"] == pytest.approx(
+            sum(row["T_iter_ms"] for row in measured) / len(measured) / 1000.0,
+            rel=1e-9,
+        )
+        assert body["mean_iter_energy_j"] == pytest.approx(
+            sum(row["E_iter_j"] for row in measured) / len(measured), rel=1e-9
+        )
+
+
+def test_cli_reports_per_iteration_time_and_energy(tmp_path):
+    stream = io.StringIO()
+    main(
+        [
+            "--device-family",
+            "h200",
+            "--meas-steps",
+            "4",
+            "--out-dir",
+            str(tmp_path / "cli"),
+            "--dry-run",
+        ],
+        stream=stream,
+    )
+    text = stream.getvalue()
+
+    assert "measured iters/arm" in text
+    assert "warmup excluded" in text
+    for arm in Arm:
+        line = next(row for row in text.splitlines() if f" {arm.value:<11} " in row)
+        assert "iter_time=" in line
+        assert "iter_energy=" in line
+        assert "saved " in line
